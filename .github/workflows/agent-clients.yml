@@ -46,7 +46,7 @@ jobs:
     name: Build and execute ${{ matrix.target }}
     needs: select
     if: needs.select.outputs.required == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-15' || matrix.os == 'macos-arm64' || matrix.os == 'macos-x64') && 'macarm-macos-26' || matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
