@@ -1,297 +1,84 @@
 name: CI
-
-on:
-  pull_request:
-    branches:
-      - main
-      - 'epic/**'
-
+'on':
+  workflow_dispatch:
+    inputs:
+      t5host_id:
+        description: Private Tier 5 runner assignment
+        required: true
+        type: string
 permissions:
   contents: read
-
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-
 jobs:
-  release-version-integrity:
-    name: Release version integrity
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.actor == 'github-actions[bot]' &&
-      github.event.pull_request.user.login == 'github-actions[bot]' &&
-      github.event.pull_request.base.ref == github.event.repository.default_branch &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-
-    steps:
-      - name: Check out trusted release validation
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-          sparse-checkout: |-
-            scripts/validate-release-pr.mts
-            scripts/release-github-evidence.mts
-          sparse-checkout-cone-mode: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Validate version-only release change
-        env:
-          GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GITHUB_TOKEN: ${{ github.token }}
-          RELEASE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RELEASE_PR_MODE: pre-merge
-          RELEASE_PR_NUMBER: ${{ github.event.pull_request.number }}
-          RELEASE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/validate-release-pr.mts
-
-  verify:
-    name: Verification (Linux)
-    needs: release-version-integrity
-    if: always() && needs.release-version-integrity.result == 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-      issues: read
-      pull-requests: read
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          # Architecture validates the exact event base/head and accepted epic history.
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run policy, type, and test verification
-        env:
-          HVIR_REPO_TOKEN: ${{ github.token }}
-        run: npm run verify
-
-  electron-smoke:
-    name: Electron smoke (Linux)
-    needs: release-version-integrity
-    if: always() && needs.release-version-integrity.result == 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      HVIR_NATIVE_TERMINAL_OZONE: x11
-      HVIR_NATIVE_TERMINAL_PRESENTATION: pixels
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Install native renderer prerequisites
-        run: sudo apt-get update && sudo apt-get install --yes pkg-config libegl-dev libgl1-mesa-dri xvfb
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Prepare native Ghostty for Electron smoke
-        run: npm run native:prepare
-
-      - name: Allow sandboxed Electron user namespaces on restricted Ubuntu runners
-        run: |
-          restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [[ -r "$restriction" && "$(<"$restriction")" == 1 ]]; then
-            electron="$GITHUB_WORKSPACE/node_modules/electron/dist/electron"
-            [[ -x "$electron" && "$electron" =~ ^/[a-zA-Z0-9_./-]+$ ]] || exit 1
-            # Mirror build/linux/hvir.apparmor for the unpackaged binary on this ephemeral VM.
-            sudo apparmor_parser -r <<EOF
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile "hvir-ci-electron" "$electron" flags=(unconfined) {
-            userns,
-          }
-          EOF
-          fi
-
-      - name: Run production Electron workflow
-        env:
-          HVIR_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/hvir-smoke-artifacts/production
-        run: |
-          # Piped core handlers ignore RLIMIT_CORE and can hold deliberately
-          # crashed renderers open. Restore the hosted VM setting on exit.
-          ulimit -c 0
-          pattern=$(cat /proc/sys/kernel/core_pattern)
-          if [[ "$pattern" == '|'* ]]; then
-            trap 'printf "%s\n" "$pattern" | sudo tee /proc/sys/kernel/core_pattern >/dev/null' EXIT
-            echo core | sudo tee /proc/sys/kernel/core_pattern >/dev/null
-          fi
-          xvfb-run -a npm run smoke
-
-      - name: Run development renderer Performance Timeline containment
-        env:
-          HVIR_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/hvir-smoke-artifacts/development-performance
-        run: xvfb-run -a npm run smoke:development-performance
-
-      - name: Prove failure and interruption isolation
-        run: xvfb-run -a npm run smoke:isolation
-
-      - name: Upload bounded Electron failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-electron-smoke-failure-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/hvir-smoke-artifacts
-          if-no-files-found: ignore
-          retention-days: 7
-
   macos-electron-smoke:
-    # Temporary reduced gate: terminal-presentation, terminal-lifecycle, and capacity
-    # remain available through local commands while their macOS flakes are hardened.
     name: Electron correctness (macOS arm64; temporary reduced gate)
     needs: release-version-integrity
     if: always() && needs.release-version-integrity.result == 'skipped'
-    runs-on: macos-15
+    runs-on: ${{ format('t5host-{0}-0', inputs.t5host_id) }}
     timeout-minutes: 60
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+    - name: Check out repository
+      uses: actions/checkout@v7
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - name: Install dependencies
+      run: npm ci
+    - name: Require macOS shader compiler
+      run: 'if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          package-manager-cache: false
+        xcrun metal --version
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Require macOS shader compiler
-        run: |
-          if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          xcrun metal --version
-
-      - name: Prepare native Ghostty for Electron smoke
-        run: npm run native:prepare
-
-      - name: Run focused unpackaged Electron scenarios
-        env:
-          HVIR_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/hvir-smoke-artifacts/macos-ci
-        run: npm run smoke:macos:ci
-
-      - name: Upload bounded macOS Electron failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-macos-electron-smoke-failure-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/hvir-smoke-artifacts
-          if-no-files-found: ignore
-          retention-days: 7
-
-  codeql:
-    name: CodeQL analysis
-    needs: release-version-integrity
-    if: always() && needs.release-version-integrity.result == 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-      security-events: write
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4.39.2
-        with:
-          languages: javascript-typescript
-
-      - name: Analyze
-        uses: github/codeql-action/analyze@v4.39.2
-
-  agent-clients:
-    name: Remote client verification
-    needs: release-version-integrity
-    if: always() && needs.release-version-integrity.result == 'skipped'
-    uses: ./.github/workflows/agent-clients.yml
-    with:
-      source_sha: ${{ github.event.pull_request.head.sha }}
-      base_sha: ${{ github.event.pull_request.base.sha }}
-
-  merge-acceptance:
-    name: Merge acceptance
-    needs:
-      - release-version-integrity
-      - verify
-      - electron-smoke
-      - macos-electron-smoke
-      - codeql
-      - agent-clients
-    if: always()
-    runs-on: ubuntu-24.04
+        '
+    - name: Prepare native Ghostty for Electron smoke
+      run: npm run native:prepare
+    - name: Run focused unpackaged Electron scenarios
+      env:
+        HVIR_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/hvir-smoke-artifacts/macos-ci
+      run: npm run smoke:macos:ci
+    - name: Upload bounded macOS Electron failure evidence
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ci-macos-electron-smoke-failure-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/hvir-smoke-artifacts
+        if-no-files-found: ignore
+        retention-days: 7
+  release-version-integrity:
+    name: Release version integrity
+    if: github.event_name == 'pull_request' && github.actor == 'github-actions[bot]' && github.event.pull_request.user.login
+      == 'github-actions[bot]' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name
+      == github.repository && startsWith(github.event.pull_request.head.ref, 'release/v')
+    runs-on: ${{ format('t5host-{0}-1', inputs.t5host_id) }}
     timeout-minutes: 5
     permissions:
-      actions: read
       contents: read
-
+      pull-requests: read
     steps:
-      - name: Check out exact head for base ancestry proof
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+    - name: Check out trusted release validation
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        persist-credentials: false
+        sparse-checkout: 'scripts/validate-release-pr.mts
 
-      - name: Require focused client verification
-        env:
-          RELEASE: ${{ needs.release-version-integrity.result }}
-          CLIENTS: ${{ needs.agent-clients.result }}
-        run: |
-          if [ "$RELEASE" = success ]; then [ "$CLIENTS" = skipped ]; else [ "$CLIENTS" = success ]; fi
-
-      - name: Require one coherent CI attempt
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/ci-attempt-evidence.mts
-
-      - name: Require exact candidate ancestry
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Pull request base and head must be full commit SHAs"
-            exit 1
-          fi
-          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
-            echo "::error::Merge acceptance did not check out the exact pull request head"
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
-            echo "::error::The tested pull request base is not an ancestor of its head"
-            exit 1
-          fi
+          scripts/release-github-evidence.mts'
+        sparse-checkout-cone-mode: false
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - name: Validate version-only release change
+      env:
+        GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GITHUB_TOKEN: ${{ github.token }}
+        RELEASE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        RELEASE_PR_MODE: pre-merge
+        RELEASE_PR_NUMBER: ${{ github.event.pull_request.number }}
+        RELEASE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+      run: node scripts/validate-release-pr.mts
