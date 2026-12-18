@@ -17,7 +17,7 @@ permissions:
 jobs:
   select:
     name: Select focused client checks
-    runs-on: ubuntu-24.04
+    runs-on: "t5host-62fe8b7d1bd68e2df7fd-parked"
     outputs:
       required: ${{ steps.selection.outputs.required }}
     steps:
@@ -46,7 +46,7 @@ jobs:
     name: Build and execute ${{ matrix.target }}
     needs: select
     if: needs.select.outputs.required == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: "t5host-62fe8b7d1bd68e2df7fd-parked"
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -89,7 +89,7 @@ jobs:
     name: Focused client acceptance
     needs: [select, build]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: "t5host-62fe8b7d1bd68e2df7fd-parked"
     steps:
       - env:
           SELECTED: ${{ needs.select.result }}
